@@ -7,10 +7,13 @@
 #include <string>
 #include <algorithm>
 #include <cstdint>
+#include <stdexcept>
 
 namespace py = pybind11;
 
 namespace sycl_flow {
+
+using FloatArrayC = py::array_t<float, py::array::c_style | py::array::forcecast>;
 
 struct alignas(8) HashEntry {
     uint32_t flat_coord; // 32-bit DEM index (up to 4.29 billion cells)
@@ -39,16 +42,14 @@ inline size_t next_pow2(size_t v) {
 inline size_t compute_default_ring_capacity(size_t rows, size_t cols, size_t total_cells, bool infraBool) {
     if (infraBool) {
         // Infrastructure backtracking requires full path history in [0, queue_size)
-        return std::clamp<size_t>(next_pow2(total_cells / 16), 1024, 32768);
+        return std::clamp<size_t>(next_pow2(total_cells / 16), 1024, 65536);
     }
     // Active 1D wavefront perimeter scales with grid cross-section 2 * (rows + cols)
-    // On avaParabola (401x1001): 2 * 1402 = 2804 -> next_pow2 = 4096
     return std::clamp<size_t>(next_pow2(2 * (rows + cols)), 256, 65536);
 }
 
 inline size_t compute_default_hash_capacity(size_t total_cells) {
     // Scale hash buckets with 2D DEM area (total_cells / 16)
-    // On avaParabola (401,401 cells): 401401 / 16 = 25087 -> next_pow2 = 32768
     return std::clamp<size_t>(next_pow2(total_cells / 16), 1024, 262144);
 }
 
@@ -67,6 +68,7 @@ struct SoAQueueDeviceView {
     int* isForest;
     int* forest_int_count;
     float* node_infra;
+    int* alias_prev;            // Previous queue slot sharing the same (r, c) coordinate (infraBool only, -1 if first)
     HashEntry* hash_table;      // Interleaved SoA: index(h, w) = h * num_workers + w
 
     size_t num_workers;
@@ -98,7 +100,7 @@ inline constexpr size_t soa_bytes_per_node(bool infraBool, bool forestBool) {
           + sizeof(float) * 9        // parent_z_deltas
           + sizeof(uint8_t) * 2)     // is_start, parent_is_start (54 bytes)
           + (forestBool ? (sizeof(float) * 2 + sizeof(int) * 2) : 0) // min_distance, minDistXYZ, isForest, forest_int_count (+16 bytes)
-          + (infraBool ? (sizeof(int) * 8 + sizeof(int) + sizeof(float)) : 0); // parent_indices, num_parents, node_infra (+40 bytes)
+          + (infraBool ? (sizeof(int) * 8 + sizeof(int) + sizeof(float) + sizeof(int)) : 0); // parent_indices, num_parents, node_infra, alias_prev (+44 bytes)
 }
 
 inline void atomic_max_float(float* addr, float val) {
@@ -159,7 +161,7 @@ inline WorkConfig determine_optimal_configuration(
     size_t work_group_size = 64;
 
     if (is_cpu) {
-        // For CPU devices, workers = CPU hardware threads/cores (e.g. 12 to 32)
+        // For CPU devices, workers = CPU hardware threads/cores
         num_workers = std::max<size_t>(1, compute_units);
         num_workers = std::min<size_t>(num_workers, num_release_cells);
         work_group_size = 1;
@@ -187,7 +189,7 @@ inline WorkConfig determine_optimal_configuration(
         // Query hardware subgroup sizes instead of hardcoding 64 blindly
         auto sg_sizes = dev.get_info<sycl::info::device::sub_group_sizes>();
         size_t max_sg = sg_sizes.empty() ? 32 : *std::max_element(sg_sizes.begin(), sg_sizes.end());
-        work_group_size = std::clamp<size_t>(max_sg * 2, 32, 128); // 2 warps/wavefronts per WG (64 on NVIDIA/Wave32)
+        work_group_size = std::clamp<size_t>(max_sg * 2, 32, 128); // 2 warps/wavefronts per WG
 
         const char* env_wg_size = std::getenv("ACPP_WORK_GROUP_SIZE");
         if (env_wg_size != nullptr) {
@@ -275,8 +277,8 @@ inline WorkConfig determine_optimal_configuration(
 }
 
 py::tuple run_sycl_calculation(
-    py::array_t<float> dem,
-    py::array_t<float> release,
+    FloatArrayC dem,
+    FloatArrayC release,
     py::object infra,                      // none or np.ndarray
     float alpha,
     float exp,
@@ -293,47 +295,93 @@ py::tuple run_sycl_calculation(
     py::object forestParams,               // none or py::dict
     std::string device_type
 ) {
-    // extract info from python arrays
+    // extract info from python arrays (guaranteed C-contiguous float32 via FloatArrayC)
     py::buffer_info dem_info = dem.request();
     py::buffer_info rel_info = release.request();
-    
-    int rows = dem_info.shape[0];
-    int cols = dem_info.shape[1];
+
+    if (dem_info.ndim != 2) {
+        throw std::invalid_argument("SYCL input 'dem' must be a 2D array");
+    }
+    int rows = static_cast<int>(dem_info.shape[0]);
+    int cols = static_cast<int>(dem_info.shape[1]);
     int total_cells = rows * cols;
-    
+
+    auto validate_2d_shape = [&](const py::buffer_info& info, const char* name) {
+        if (info.ndim != 2 || info.shape[0] != rows || info.shape[1] != cols) {
+            throw std::invalid_argument(
+                std::string("SYCL input '") + name + "' must be a 2D array with shape (" +
+                std::to_string(rows) + ", " + std::to_string(cols) + ")"
+            );
+        }
+    };
+    validate_2d_shape(rel_info, "release");
+
     float* dem_ptr = static_cast<float*>(dem_info.ptr);
     float* rel_ptr = static_cast<float*>(rel_info.ptr);
 
-    // unpack infrastructure and forest pointers
+    // Owning C-contiguous float32 handles declared at function scope so backing buffers stay alive through q.memcpy
+    FloatArrayC infra_arr;
     float* infra_ptr = nullptr;
     if (infraBool && !infra.is_none()) {
-        auto infra_arr = infra.cast<py::array_t<float>>();
-        infra_ptr = static_cast<float*>(infra_arr.request().ptr);
-    }
-    float* forest_ptr = nullptr;
-    if (forestBool && !forestArray.is_none()) {
-        auto forest_arr = forestArray.cast<py::array_t<float>>();
-        forest_ptr = static_cast<float*>(forest_arr.request().ptr);
+        infra_arr = FloatArrayC::ensure(infra);
+        if (!infra_arr) {
+            throw std::invalid_argument("SYCL input 'infra' could not be converted to a C-contiguous float32 array");
+        }
+        py::buffer_info info = infra_arr.request();
+        validate_2d_shape(info, "infra");
+        infra_ptr = static_cast<float*>(info.ptr);
     }
 
-    // unpack varParams
+    FloatArrayC forest_arr;
+    float* forest_ptr = nullptr;
+    if (forestBool && !forestArray.is_none()) {
+        forest_arr = FloatArrayC::ensure(forestArray);
+        if (!forest_arr) {
+            throw std::invalid_argument("SYCL input 'forestArray' could not be converted to a C-contiguous float32 array");
+        }
+        py::buffer_info info = forest_arr.request();
+        validate_2d_shape(info, "forestArray");
+        forest_ptr = static_cast<float*>(info.ptr);
+    }
+
+    // unpack varParams (owning handles kept alive at function scope)
     bool varUmaxBool = varParams["varUmaxBool"].cast<bool>();
+    FloatArrayC umax_arr;
     float* varUmax_ptr = nullptr;
     if (varUmaxBool && !varParams["varUmaxArray"].is_none()) {
-        auto umax_arr = varParams["varUmaxArray"].cast<py::array_t<float>>();
-        varUmax_ptr = static_cast<float*>(umax_arr.request().ptr);
+        umax_arr = FloatArrayC::ensure(varParams["varUmaxArray"]);
+        if (!umax_arr) {
+            throw std::invalid_argument("SYCL input 'varUmaxArray' could not be converted to a C-contiguous float32 array");
+        }
+        py::buffer_info info = umax_arr.request();
+        validate_2d_shape(info, "varUmaxArray");
+        varUmax_ptr = static_cast<float*>(info.ptr);
     }
+
     bool varAlphaBool = varParams["varAlphaBool"].cast<bool>();
+    FloatArrayC valpha_arr;
     float* varAlpha_ptr = nullptr;
     if (varAlphaBool && !varParams["varAlphaArray"].is_none()) {
-        auto valpha_arr = varParams["varAlphaArray"].cast<py::array_t<float>>();
-        varAlpha_ptr = static_cast<float*>(valpha_arr.request().ptr);
+        valpha_arr = FloatArrayC::ensure(varParams["varAlphaArray"]);
+        if (!valpha_arr) {
+            throw std::invalid_argument("SYCL input 'varAlphaArray' could not be converted to a C-contiguous float32 array");
+        }
+        py::buffer_info info = valpha_arr.request();
+        validate_2d_shape(info, "varAlphaArray");
+        varAlpha_ptr = static_cast<float*>(info.ptr);
     }
+
     bool varExponentBool = varParams["varExponentBool"].cast<bool>();
+    FloatArrayC vexponent_arr;
     float* varExponent_ptr = nullptr;
     if (varExponentBool && !varParams["varExponentArray"].is_none()) {
-        auto vexponent_arr = varParams["varExponentArray"].cast<py::array_t<float>>();
-        varExponent_ptr = static_cast<float*>(vexponent_arr.request().ptr);
+        vexponent_arr = FloatArrayC::ensure(varParams["varExponentArray"]);
+        if (!vexponent_arr) {
+            throw std::invalid_argument("SYCL input 'varExponentArray' could not be converted to a C-contiguous float32 array");
+        }
+        py::buffer_info info = vexponent_arr.request();
+        validate_2d_shape(info, "varExponentArray");
+        varExponent_ptr = static_cast<float*>(info.ptr);
     }
 
     // unpack forestParams
@@ -497,6 +545,7 @@ py::tuple run_sycl_calculation(
         size_t size_is_forest = forestBool ? (total_elements * sizeof(int)) : 0;
         size_t size_forest_int = forestBool ? (total_elements * sizeof(int)) : 0;
         size_t size_infra = infraBool ? (total_elements * sizeof(float)) : 0;
+        size_t size_alias_prev = infraBool ? (total_elements * sizeof(int)) : 0;
 
         size_t offset = 0;
         size_t offset_r = offset; offset += align_128(size_r);
@@ -534,6 +583,10 @@ py::tuple run_sycl_calculation(
         if (infraBool) {
             offset += align_128(size_infra);
         }
+        size_t offset_alias_prev = offset;
+        if (infraBool) {
+            offset += align_128(size_alias_prev);
+        }
         size_t total_work_pool_bytes = offset;
 
         uint8_t* d_work_pool = sycl::malloc_device<uint8_t>(total_work_pool_bytes, q);
@@ -558,6 +611,7 @@ py::tuple run_sycl_calculation(
         q_view.isForest = forestBool ? reinterpret_cast<int*>(d_work_pool + offset_is_forest) : nullptr;
         q_view.forest_int_count = forestBool ? reinterpret_cast<int*>(d_work_pool + offset_forest_int) : nullptr;
         q_view.node_infra = infraBool ? reinterpret_cast<float*>(d_work_pool + offset_infra) : nullptr;
+        q_view.alias_prev = infraBool ? reinterpret_cast<int*>(d_work_pool + offset_alias_prev) : nullptr;
         q_view.hash_table = d_hash_table;
         q_view.num_workers = num_workers;
         q_view.capacity_per_path = capacity_per_path;
@@ -570,13 +624,16 @@ py::tuple run_sycl_calculation(
         int init_counter = 0;
         q.memcpy(d_task_counter, &init_counter, sizeof(int));
 
-        // Diagnostic: Track maximum queue depth and peak active wavefront reached across all paths
+        // Diagnostic: Track maximum queue depth, peak active wavefront, and any queue overflows
         int* d_max_queue_depth = sycl::malloc_device<int>(1, q);
         int* d_max_active_frontier = sycl::malloc_device<int>(1, q);
+        int* d_queue_overflows = sycl::malloc_device<int>(1, q);
         int init_max_depth = 0;
         int init_max_frontier = 0;
+        int init_queue_overflows = 0;
         q.memcpy(d_max_queue_depth, &init_max_depth, sizeof(int));
         q.memcpy(d_max_active_frontier, &init_max_frontier, sizeof(int));
+        q.memcpy(d_queue_overflows, &init_queue_overflows, sizeof(int));
 
         // Host to Device copies
         q.memcpy(rel_indices, release_flat_indices.data(), num_release_cells * sizeof(int));
@@ -604,6 +661,8 @@ py::tuple run_sycl_calculation(
                 max_depth_tracker(*d_max_queue_depth);
             sycl::atomic_ref<int, sycl::memory_order::relaxed, sycl::memory_scope::device, sycl::access::address_space::global_space> 
                 max_frontier_tracker(*d_max_active_frontier);
+            sycl::atomic_ref<int, sycl::memory_order::relaxed, sycl::memory_scope::device, sycl::access::address_space::global_space> 
+                queue_overflow_tracker(*d_queue_overflows);
 
             auto is_nodata = [=](float val) {
                 return sycl::isnan(val) || sycl::fabs(val - nodata) < 1e-3f;
@@ -630,6 +689,7 @@ py::tuple run_sycl_calculation(
             int my_task_id = -1;
             uint16_t worker_gen = 0;
             int local_max_frontier = 0;
+            bool path_has_revisit = false;
 
             float thread_max_z_delta = max_z_delta;
             float thread_alpha = alpha;
@@ -643,9 +703,6 @@ py::tuple run_sycl_calculation(
                         max_depth_tracker.fetch_max(queue_size);
                         max_frontier_tracker.fetch_max(local_max_frontier);
 
-                        // Optimization B: Output accumulation (z_delta, flux, counts, forest_int) is done on-the-fly.
-                        // The O(N^2) flush serialization loops are eliminated!
-
                         // Backtracking for infrastructure (only if infraBool && q.node_infra != nullptr)
                         if (infraBool && q.node_infra != nullptr) {
                             for (int i = 0; i < queue_size; i++) {
@@ -653,15 +710,50 @@ py::tuple run_sycl_calculation(
                                 float infra_val = infra_map[q.r[idx_i] * cols + q.c[idx_i]];
                                 q.node_infra[idx_i] = sycl::max(0.0f, infra_val);
                             }
-                            for (int i = queue_size - 1; i >= 0; i--) {
-                                size_t idx_i = q.idx(i, worker_id);
-                                float val = q.node_infra[idx_i];
-                                int np = q.num_parents[idx_i];
-                                for (int p = 0; p < np; p++) {
-                                    int p_idx = q.parent_indices[q.parent_idx(i, worker_id, p)];
-                                    size_t parent_mem_idx = q.idx(p_idx, worker_id);
-                                    if (val > q.node_infra[parent_mem_idx]) {
-                                        q.node_infra[parent_mem_idx] = val;
+                            bool changed = true;
+                            while (changed) {
+                                changed = false;
+                                // Reverse propagation along parent edges + backward alias sync
+                                for (int i = queue_size - 1; i >= 0; i--) {
+                                    size_t idx_i = q.idx(i, worker_id);
+                                    float val = q.node_infra[idx_i];
+                                    if (val > 0.0f) {
+                                        int np = q.num_parents[idx_i];
+                                        for (int p = 0; p < np; p++) {
+                                            int p_idx = q.parent_indices[q.parent_idx(i, worker_id, p)];
+                                            size_t parent_mem_idx = q.idx(p_idx, worker_id);
+                                            if (val > q.node_infra[parent_mem_idx]) {
+                                                q.node_infra[parent_mem_idx] = val;
+                                                changed = true;
+                                            }
+                                        }
+                                        if (path_has_revisit) {
+                                            int prev_slot = q.alias_prev[idx_i];
+                                            if (prev_slot >= 0) {
+                                                size_t prev_mem_idx = q.idx(prev_slot, worker_id);
+                                                if (val > q.node_infra[prev_mem_idx]) {
+                                                    q.node_infra[prev_mem_idx] = val;
+                                                    changed = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                // If no coordinate was revisited, parent_idx < i guarantees a single reverse pass is exact
+                                if (!path_has_revisit) {
+                                    break;
+                                }
+                                // Forward alias sync so earlier slots' values also propagate into later slots of the same (r, c)
+                                for (int i = 0; i < queue_size; i++) {
+                                    size_t idx_i = q.idx(i, worker_id);
+                                    int prev_slot = q.alias_prev[idx_i];
+                                    if (prev_slot >= 0) {
+                                        size_t prev_mem_idx = q.idx(prev_slot, worker_id);
+                                        float prev_val = q.node_infra[prev_mem_idx];
+                                        if (prev_val > q.node_infra[idx_i]) {
+                                            q.node_infra[idx_i] = prev_val;
+                                            changed = true;
+                                        }
                                     }
                                 }
                             }
@@ -675,6 +767,7 @@ py::tuple run_sycl_calculation(
                         queue_size = 0;
                         q_idx = 0;
                         local_max_frontier = 0;
+                        path_has_revisit = false;
                     }
 
                     while (true) {
@@ -691,10 +784,11 @@ py::tuple run_sycl_calculation(
                             queue_size = 0;
                             q_idx = 0;
                             local_max_frontier = 0;
+                            path_has_revisit = false;
 
                             worker_gen++;
                             if (worker_gen == 0) {
-                                // Wrapped around 65,535 paths on this single worker: clear this worker's hash slice
+                                // clear this worker's hash slice
                                 worker_gen = 1;
                                 for (size_t h = 0; h < q.hash_capacity; h++) {
                                     q.hash_table[h * num_workers + static_cast<size_t>(worker_id)] = HashEntry{0u, 0u, 0u};
@@ -731,6 +825,7 @@ py::tuple run_sycl_calculation(
                             q.parent_is_start[start_idx] = 0;
                             if (infraBool) {
                                 q.num_parents[start_idx] = 0;
+                                q.alias_prev[start_idx] = -1;
                             }
                             if (forestBool) {
                                 q.min_distance[start_idx] = 0.0f;
@@ -795,7 +890,7 @@ py::tuple run_sycl_calculation(
                         current_flux = sycl::max(0.0003f, current_flux - detrainment);
                     }
 
-                    // Optimization B: On-The-Fly Atomic Output Accumulation
+                    // On-The-Fly Atomic Output Accumulation
                     atomic_max_float(&z_delta[curr_flat], curr_z_delta);
                     atomic_max_float(&flux[curr_flat], current_flux);
                     if (forestBool && forestInteraction) {
@@ -1103,9 +1198,9 @@ py::tuple run_sycl_calculation(
                     int dc = nc - curr_c;
                     int flat = nr * cols + nc;
 
-                    // Optimization A: O(1) Tag-Versioned Aligned HashEntry Table Lookup
                     uint32_t h = (static_cast<uint32_t>(flat) * 2654435761u) & q.hash_mask;
                     int found_slot = -1;
+                    int prev_coord_slot = -1;
                     bool is_first_visit = false;
                     uint32_t target_h = h;
                     bool slot_found_in_hash = false;
@@ -1115,12 +1210,14 @@ py::tuple run_sycl_calculation(
                         HashEntry entry = q.hash_table[h_idx];
 
                         if (entry.task_gen == worker_gen && entry.flat_coord == static_cast<uint32_t>(flat)) {
-                            // Coordinate was already visited earlier in this path!
+                            // Coordinate was already visited earlier in this path
                             uint16_t cand_slot = entry.ring_slot;
                             size_t f_idx = q.idx(cand_slot, worker_id);
-                            // Check if cand_slot is STILL an active unpopped frontier node for (nr, nc):
+                            // Check if cand_slot is still an active unpopped frontier node for (nr, nc):
                             if (q.is_start[f_idx] != 2 && q.r[f_idx] == nr && q.c[f_idx] == nc) {
                                 found_slot = static_cast<int>(cand_slot);
+                            } else if (infraBool && q.r[f_idx] == nr && q.c[f_idx] == nc) {
+                                prev_coord_slot = static_cast<int>(cand_slot);
                             }
                             target_h = h;
                             slot_found_in_hash = true;
@@ -1140,7 +1237,7 @@ py::tuple run_sycl_calculation(
                     float dy = (dr == 0) ? 0.0f : cellsize;
                     float dz = sycl::fabs(dem[curr_flat] - dem[flat]);
                     float dist2d = sycl::sqrt(dx * dx + dy * dy);
-                    float dist3d = forestBool ? sycl::sqrt(dy * dy + dy * dy + dz * dz) : 0.0f; // Replicate Python typo where dx is replaced by dy
+                    float dist3d = forestBool ? sycl::sqrt(dy * dy + dy * dy + dz * dz) : 0.0f; // TODO: Fix this line, it should be sqrt(dx*dx + dy*dy + dz*dz)
 
                     if (found_slot != -1) {
                         size_t f_idx = q.idx(found_slot, worker_id);
@@ -1216,6 +1313,10 @@ py::tuple run_sycl_calculation(
                             if (infraBool) {
                                 q.num_parents[new_idx] = 1;
                                 q.parent_indices[q.parent_idx(new_logical_slot, worker_id, 0)] = curr_slot;
+                                q.alias_prev[new_idx] = prev_coord_slot;
+                                if (prev_coord_slot >= 0) {
+                                    path_has_revisit = true;
+                                }
                             }
 
                             // Update hash table entry
@@ -1234,6 +1335,8 @@ py::tuple run_sycl_calculation(
                                     atomic_counts(counts[flat]);
                                 atomic_counts.fetch_add(1);
                             }
+                        } else {
+                            queue_overflow_tracker.fetch_add(1);
                         }
                     }
                 }
@@ -1242,20 +1345,28 @@ py::tuple run_sycl_calculation(
         });
         q.wait_and_throw();
 
-        // Query diagnostic peak queue depth and peak active wavefront
+        // Query diagnostic peak queue depth, peak active wavefront, and overflow count
         int host_max_queue_depth = 0;
         int host_max_active_frontier = 0;
+        int host_queue_overflows = 0;
         q.memcpy(&host_max_queue_depth, d_max_queue_depth, sizeof(int));
         q.memcpy(&host_max_active_frontier, d_max_active_frontier, sizeof(int));
+        q.memcpy(&host_queue_overflows, d_queue_overflows, sizeof(int));
         q.wait_and_throw();
         sycl::free(d_max_queue_depth, q);
         sycl::free(d_max_active_frontier, q);
+        sycl::free(d_queue_overflows, q);
 
         double ring_pct = (100.0 * host_max_active_frontier) / capacity_per_path;
         std::cout << "[SYCL Diagnostic] Peak Active Wavefront: " << host_max_active_frontier 
                   << " / " << capacity_per_path << " ring slots (" << std::fixed << std::setprecision(1) 
                   << ring_pct << "% ring utilized) | Peak Total Path Length: " << host_max_queue_depth 
-                  << " cells" << std::endl;
+                  << " cells | Queue Overflows: " << host_queue_overflows << std::endl;
+        if (host_queue_overflows > 0) {
+            std::cerr << "[SYCL WARNING] Queue capacity overflow detected: " << host_queue_overflows
+                      << " neighbor pushes dropped (capacity_per_path=" << capacity_per_path
+                      << ", infraBool=" << (infraBool ? "true" : "false") << ")!" << std::endl;
+        }
 
         // Device to Host memory copies
         q.memcpy(host_z_delta.data(), z_delta, total_cells * sizeof(float));

@@ -244,6 +244,17 @@ def run(optTuple):
         rel_f32 = np.ascontiguousarray(release, dtype=np.float32)
         infra_f32 = np.ascontiguousarray(infra, dtype=np.float32) if infraBool and isinstance(infra, np.ndarray) else None
         forest_f32 = np.ascontiguousarray(forestArray, dtype=np.float32) if isinstance(forestArray, np.ndarray) else None
+        sycl_var_params = {
+            "varUmaxBool": varParams["varUmaxBool"],
+            "varUmaxArray": np.ascontiguousarray(varParams["varUmaxArray"], dtype=np.float32)
+            if varParams["varUmaxArray"] is not None else None,
+            "varAlphaBool": varParams["varAlphaBool"],
+            "varAlphaArray": np.ascontiguousarray(varParams["varAlphaArray"], dtype=np.float32)
+            if varParams["varAlphaArray"] is not None else None,
+            "varExponentBool": varParams["varExponentBool"],
+            "varExponentArray": np.ascontiguousarray(varParams["varExponentArray"], dtype=np.float32)
+            if varParams["varExponentArray"] is not None else None,
+        }
 
         zDeltaArray, fluxArray, countArray, backcalc, forestIntArray = sycl_core.run_sycl_calculation(
             dem_f32,
@@ -257,7 +268,7 @@ def run(optTuple):
             cellsize,
             infraBool,
             forestBool,
-            varParams,
+            sycl_var_params,
             fluxDistOldVersionBool,
             previewMode,
             forest_f32,
